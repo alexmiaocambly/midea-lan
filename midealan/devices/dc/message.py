@@ -36,6 +36,10 @@ type ControlValue = bool | int | str | None
 
 PROFILE_MODEL = "38208801"
 PROFILE_SUBTYPE = 13367
+# Toshiba TUYU 2.0 Pro DH-10T18B (China): generic program codes, verified dryness,
+# low-temperature key reported as 0/1 at the extended temperature offset.
+PROFILE_TUYU_MODEL = "38208761"
+PROFILE_TUYU_SUBTYPE = 14645
 STATUS_IDLE = 0
 STATUS_STANDBY = 1
 STATUS_PAUSE = 3
@@ -736,4 +740,123 @@ class DCControls:
                 DRYNESS_STORAGE,
             ):
                 body[DRYNESS_OFFSET] = DRYNESS_READY_TO_WEAR
+        return body
+
+
+# Program codes read from a DH-10T18B while turning the knob (generic table).
+TUYU_PROGRAM_CODES = (2, 17, 43, 42, 8, 6, 14, 26, 39, 12, 0, 15, 49, 11)
+TUYU_LOW_TEMPERATURE = {0: "standard", 1: "low"}
+# The panel key reports 1 when on; the profile command (2 = low) reports 2.
+TUYU_LOW_TEMPERATURE_REPORT = {0: "standard", 1: "low", 2: "low"}
+# The panel's third dryness step (ready to iron), shown before ready-to-wear.
+TUYU_DRYNESS_READY_TO_IRON = 1
+# Set after long-pressing the panel's remote key (door closed); cleared at power
+# off. Without it the dryer acknowledges but ignores every parameter write.
+TUYU_REMOTE_OFFSET = 35
+TUYU_REMOTE_MASK = 0x04
+
+
+class TuyuDCControls(DCControls):
+    """Toshiba TUYU dryer: knob programs, dryness, read-only low temperature."""
+
+    def __init__(self) -> None:
+        """Use the generic layout with panel-verified dryness and knob programs."""
+        super().__init__(profile=False)
+        self.fields = {
+            ControlAttributes.program_control: ParameterField(
+                PROGRAM_OFFSET,
+                {code: GENERIC_PROGRAMS[code] for code in TUYU_PROGRAM_CODES},
+            ),
+            ControlAttributes.dryness_control: ParameterField(
+                DRYNESS_OFFSET,
+                {
+                    TUYU_DRYNESS_READY_TO_IRON: "ready_to_iron",
+                    DRYNESS_READY_TO_WEAR: "ready_to_wear",
+                    DRYNESS_STORAGE: "storage",
+                },
+            ),
+        }
+        self.attribute_keys = (
+            *self.fields,
+            ControlAttributes.sterilize,
+            ControlAttributes.anti_wrinkle,
+            ControlAttributes.temperature_control,
+        )
+        for key in self.attribute_keys:
+            self.attributes.setdefault(key, None)
+
+    @property
+    def programs(self) -> dict[int, str]:
+        """Decode every generic code; only the knob programs are writable."""
+        return GENERIC_PROGRAMS
+
+    def remote_enabled(self) -> bool:
+        """Return whether the panel's remote-control mode is on."""
+        return bool(
+            len(self.body) > TUYU_REMOTE_OFFSET
+            and self.body[TUYU_REMOTE_OFFSET] & TUYU_REMOTE_MASK,
+        )
+
+    def is_editable(self) -> bool:
+        """Allow writes only in standby with remote mode enabled."""
+        return super().is_editable() and self.remote_enabled()
+
+    def decode(self) -> dict[ControlAttributes, ControlValue]:
+        """Add the low-temperature key (read only) to the generic decode."""
+        values = super().decode()
+        values[ControlAttributes.temperature_control] = (
+            TUYU_LOW_TEMPERATURE_REPORT.get(self.body[TEMPERATURE_REPORT_OFFSET])
+            if len(self.body) > TEMPERATURE_REPORT_OFFSET
+            else None
+        )
+        return values
+
+    def options(self, attr: str) -> list[str]:
+        """Low temperature stays read-only until its write encoding is verified."""
+        key = ControlAttributes(attr)
+        if key == ControlAttributes.temperature_control:
+            return (
+                list(TUYU_LOW_TEMPERATURE.values()) if self.attributes.get(key) else []
+            )
+        if key == ControlAttributes.dryness_control:
+            return self._options(attr) if self.attributes.get(key) else []
+        return super().options(attr)
+
+    def encode(self, attr: ControlAttributes, value: bool | float | str) -> bytearray:
+        """Send the full reported parameter block with one field changed.
+
+        This model ignores FF ("unchanged") parameter bytes, so every write
+        carries the current program block like the panel does.
+        """
+        if attr == ControlAttributes.temperature_control:
+            return self.encode_low_temperature(value)
+        body = super().encode(attr, value)
+        full = parameter_body()
+        full[BASIC_PARAMETER_START:BASIC_PARAMETER_END] = self.body[
+            BASIC_PARAMETER_START:BASIC_PARAMETER_END
+        ]
+        for index in range(BASIC_PARAMETER_START, BASIC_PARAMETER_END):
+            if body[index] != UNCHANGED:
+                full[index] = body[index]
+        return full
+
+    def encode_low_temperature(self, value: bool | float | str) -> bytearray:
+        """Write the low-temperature key with the extended temperature command.
+
+        Same frame as the verified profile, but this model's codes: profile code
+        2 lights the icon without retiming, code 1 is the panel's "on".
+        """
+        label = option_label(value)
+        if label not in TUYU_LOW_TEMPERATURE.values():
+            raise ValueError(f"Unsupported dryer temperature: {label}")
+        body = parameter_body(TEMPERATURE_BODY_LENGTH)
+        body[BASIC_PARAMETER_START:BASIC_PARAMETER_END] = self.body[
+            BASIC_PARAMETER_START:BASIC_PARAMETER_END
+        ]
+        # This model uses its own report codes for the command: 0 = off, 1 = on.
+        body[TEMPERATURE_CONTROL_OFFSET] = next(
+            code for code, option in TUYU_LOW_TEMPERATURE.items() if option == label
+        )
+        body[RESERVED_CONTROL_OFFSET] = 0
+        body[SEASON_CONTROL_OFFSET] = self.body[SEASON_REPORT_OFFSET]
         return body

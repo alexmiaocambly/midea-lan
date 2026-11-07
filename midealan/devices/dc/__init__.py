@@ -18,6 +18,8 @@ from .message import (
     BASIC_PARAMETER_START,
     PROFILE_MODEL,
     PROFILE_SUBTYPE,
+    PROFILE_TUYU_MODEL,
+    PROFILE_TUYU_SUBTYPE,
     STATUS_DELAY,
     STATUS_OFFSET,
     STATUS_START,
@@ -28,6 +30,7 @@ from .message import (
     MessagePower,
     MessageQuery,
     MessageStart,
+    TuyuDCControls,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -181,7 +184,11 @@ class MideaDCDevice(MideaDevice):
         )
         # The Lua 0xDC protocol confirms generic program, feature, and
         # appointment fields; only the extended profile fields remain gated.
-        self._controls = DCControls(profile=profile)
+        tuyu = self.subtype == PROFILE_TUYU_SUBTYPE and PROFILE_TUYU_MODEL in (
+            self.model,
+            self.sn8,
+        )
+        self._controls = TuyuDCControls() if tuyu else DCControls(profile=profile)
         self._attributes.update(self._controls.attributes)
         self._appointment_lock = RLock()
         self._pending_appointment: _PendingAppointment | None = None

@@ -11,9 +11,10 @@ from midealan.exceptions import ValueWrongType
 from .message import (
     PROFILE_MODEL,
     PROFILE_SUBTYPE,
+    PROFILE_TUYU_MODEL,
+    PROFILE_TUYU_SUBTYPE,
     PROFILE_V41_MODEL,
     PROFILE_V41_SUBTYPE,
-    PROGRAMS,
     V41_PROGRAMS,
     V41_TEMPERATURES,
     DBControls,
@@ -21,6 +22,7 @@ from .message import (
     MessagePower,
     MessageQuery,
     MessageStart,
+    TuyuDBControls,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -262,12 +264,24 @@ class MideaDBDevice(MideaDevice):
         self._is_v41_profile = is_v41
         self._profile_programs = V41_PROGRAMS if is_v41 else {}
         self._profile_temperatures = V41_TEMPERATURES if is_v41 else {}
-        self._controls = (
-            DBControls()
-            if self.subtype == PROFILE_SUBTYPE
-            and PROFILE_MODEL in (self.model, self.sn8)
-            else None
+        is_tuyu = self.subtype == PROFILE_TUYU_SUBTYPE and PROFILE_TUYU_MODEL in (
+            self.model,
+            self.sn8,
         )
+        if is_tuyu:
+            # Same V41 program/temperature codes, but writable via parameters.
+            self._profile_programs = V41_PROGRAMS
+            self._profile_temperatures = V41_TEMPERATURES
+        self._controls: DBControls | None
+        if is_tuyu:
+            self._controls = TuyuDBControls()
+        elif self.subtype == PROFILE_SUBTYPE and PROFILE_MODEL in (
+            self.model,
+            self.sn8,
+        ):
+            self._controls = DBControls()
+        else:
+            self._controls = None
         if self._controls is not None:
             self._attributes.update(self._controls.attributes)
 
@@ -314,7 +328,11 @@ class MideaDBDevice(MideaDevice):
                     self._attributes[DeviceAttributes.program] = (
                         self._program
                         | self._profile_programs
-                        | (PROGRAMS if self._controls is not None else {})
+                        | (
+                            self._controls.decode_programs
+                            if self._controls is not None
+                            else {}
+                        )
                     ).get(value, value)
                 # parse temperature
                 elif attr == DeviceAttributes.temperature:
@@ -343,6 +361,19 @@ class MideaDBDevice(MideaDevice):
             DeviceAttributes.start,
         ):
             raise ValueWrongType("[db] v41 profile is read-only")
+        if (
+            isinstance(self._controls, TuyuDBControls)
+            and attr == DeviceAttributes.start
+        ):
+            # The legacy start frame echoes the last report shifted by two
+            # bytes, which this model reads as other settings.
+            if not isinstance(value, bool):
+                raise ValueWrongType("[db] Expected bool")
+            self.build_send(
+                self._controls.start_message(value, self._message_protocol_version),
+            )
+            self.build_send(MessageQuery(self._message_protocol_version))
+            return
         if self._controls is not None and self._controls.supports(attr):
             message_set = self._controls.make_message(
                 attr,

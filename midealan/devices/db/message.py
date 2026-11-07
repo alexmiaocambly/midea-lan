@@ -41,6 +41,10 @@ PROFILE_MODEL = "38131140"
 PROFILE_SUBTYPE = 13145
 PROFILE_V41_MODEL = "38132386"
 PROFILE_V41_SUBTYPE = 0
+# Toshiba TUYU 2.0 Pro DG-10T18B (China). Same parameter offsets as the verified
+# profile, but V41-style program codes, 90 degree code 8 and linear spin steps.
+PROFILE_TUYU_MODEL = "38131881"
+PROFILE_TUYU_SUBTYPE = 14682
 STATUS_IDLE = 0
 STATUS_STANDBY = 1
 STATUS_END = 4
@@ -462,6 +466,9 @@ class DBControls:
     minimum_status_length = MINIMUM_STATUS_LENGTH
     editable_statuses = (STATUS_IDLE, STATUS_STANDBY, STATUS_END)
     appointment_statuses = (STATUS_DELAY, STATUS_DELAY_PAUSE)
+    time_fields: ClassVar[dict] = TIME_FIELDS
+    # Extra raw-code names used when decoding the read-only program sensor.
+    decode_programs: ClassVar[dict[int, str]] = PROGRAMS
     fields: ClassVar[dict[ControlAttributes, ParameterField]] = {
         ControlAttributes.program_control: ParameterField(PROGRAM_OFFSET, PROGRAMS),
         ControlAttributes.temperature_control: ParameterField(
@@ -712,7 +719,7 @@ class DBControls:
         """Calculate options from effective minutes and the request level."""
         if not self.body:
             return {}
-        request_offset, minutes_offset, offsets = TIME_FIELDS[attr]
+        request_offset, minutes_offset, offsets = self.time_fields[attr]
         request, actual = self.body[request_offset], self.body[minutes_offset]
         if request >= len(offsets) or not 0 < actual < MINUTE_SENTINEL:
             return {}
@@ -731,7 +738,7 @@ class DBControls:
         values[ControlAttributes.rinse_count] = self.fields[
             ControlAttributes.rinse_count
         ].options.get(self.body[RINSE_OFFSET] >> NIBBLE_SHIFT)
-        for attr, (_, minutes_offset, _) in TIME_FIELDS.items():
+        for attr, (_, minutes_offset, _) in self.time_fields.items():
             values[attr] = (
                 str(self.body[minutes_offset]) if self.minute_codes(attr) else None
             )
@@ -745,7 +752,7 @@ class DBControls:
     def options(self, attr: str) -> list[str]:
         """Return dynamic actual-minute options where the report supports them."""
         key = ControlAttributes(attr)
-        if key in TIME_FIELDS:
+        if key in self.time_fields:
             return list(self.minute_codes(key))
         return self._options(attr)
 
@@ -753,13 +760,13 @@ class DBControls:
         """Write one parameter without powering or starting the appliance."""
         if attr == ControlAttributes.forget_free:
             return self.encode_fresh(value)
-        if attr in TIME_FIELDS:
+        if attr in self.time_fields:
             codes = self.minute_codes(attr)
             label = option_label(value)
             if label not in codes:
                 raise ValueError(f"Unsupported time for the current program: {label}")
             body = parameter_body()
-            body[TIME_FIELDS[attr][0]] = codes[label]
+            body[self.time_fields[attr][0]] = codes[label]
             return body
         body = self._encode(attr, value)
         if attr == ControlAttributes.rinse_count:
@@ -786,3 +793,113 @@ class DBControls:
             CLOUD_PROGRAM_START:CLOUD_PROGRAM_END
         ]
         return body
+
+
+# Raw codes read from a DG-10T18B while turning the program knob.
+TUYU_PROGRAMS = {
+    0x03: "water_mixed_wash",
+    0x02: "fast_wash",
+    0x17: "fast_wash_30",
+    0x0B: "big",
+    0x05: "wool",
+    0x0F: "down_jacket",
+    0x0C: "baby_clothes",
+    0x07: "tub_clean",
+    0x09: "single_dehytration",
+    0x0A: "rinsing_dehydration",
+    0x00: "new_water_cotton",
+    0x2F: "water_remove_mite_wash",
+    0x6F: "greatwaves",
+    0x11: "cloud_program",
+}
+
+# Panel order on the device: 20, 30, 40, 60, 90, no heating.
+TUYU_TEMPERATURES = {1: "cold", 2: "20", 3: "30", 4: "40", 5: "60", 8: "90"}
+
+# Spin-time key steps 8/9/10/11/12 minutes for request codes 0..4 (code 2 = default).
+TUYU_SPIN_MINUTE_OFFSETS = (-2, -1, 0, 1, 2)
+
+TUYU_TIME_FIELDS = {
+    ControlAttributes.wash_time_control: (
+        WASH_REQUEST_OFFSET,
+        WASH_MINUTES_OFFSET,
+        WASH_MINUTE_OFFSETS,
+    ),
+    ControlAttributes.spin_time_control: (
+        SPIN_REQUEST_OFFSET,
+        SPIN_MINUTES_OFFSET,
+        TUYU_SPIN_MINUTE_OFFSETS,
+    ),
+}
+
+TUYU_NIGHT_OFFSET = 13
+TUYU_NIGHT_MASK = 0x10
+
+
+class TuyuDBControls(DBControls):
+    """Toshiba TUYU washer: panel-verified parameters only, no reservations."""
+
+    fields: ClassVar[dict[ControlAttributes, ParameterField]] = {
+        ControlAttributes.program_control: ParameterField(
+            PROGRAM_OFFSET,
+            TUYU_PROGRAMS,
+        ),
+        ControlAttributes.temperature_control: ParameterField(
+            TEMPERATURE_OFFSET,
+            TUYU_TEMPERATURES,
+        ),
+        ControlAttributes.detergent_control: DBControls.fields[
+            ControlAttributes.detergent_control
+        ],
+        ControlAttributes.rinse_count: DBControls.fields[ControlAttributes.rinse_count],
+    }
+    attribute_keys = (
+        *fields,
+        ControlAttributes.wash_time_control,
+        ControlAttributes.spin_time_control,
+    )
+    time_fields: ClassVar[dict] = TUYU_TIME_FIELDS
+    decode_programs: ClassVar[dict[int, str]] = TUYU_PROGRAMS
+
+    def __init__(self) -> None:
+        """Expose parameters only; reservations are not verified on this model."""
+        self.body = b""
+        self.attributes = dict.fromkeys(self.attribute_keys)
+        self.attributes[ControlAttributes.parameter_control_supported] = True
+        self.attributes[ControlAttributes.parameter_controls_available] = False
+
+    def supports(self, attr: str) -> bool:
+        """Return whether an attribute is a writable parameter."""
+        return attr in self.attribute_keys
+
+    def update(self, body: bytearray) -> dict[ControlAttributes, ControlValue]:
+        """Replace the snapshot only from complete status/query bodies."""
+        if len(body) < self.minimum_status_length or body[0] not in STATUS_BODY_TYPES:
+            return {}
+        self.body = bytes(body)
+        self.attributes.update(dict.fromkeys(self.attribute_keys))
+        self.attributes.update(self.decode())
+        self.attributes[ControlAttributes.parameter_controls_available] = (
+            self.is_editable()
+        )
+        return dict(self.attributes)
+
+    def decode(self) -> dict[ControlAttributes, ControlValue]:
+        """Decode like the verified profile, without the forget-free flag."""
+        values = super().decode()
+        values.pop(ControlAttributes.forget_free, None)
+        return values
+
+    def night_wash(self) -> bool | None:
+        """Read the night-wash key flag (read only)."""
+        if len(self.body) <= TUYU_NIGHT_OFFSET:
+            return None
+        return bool(self.body[TUYU_NIGHT_OFFSET] & TUYU_NIGHT_MASK)
+
+    def start_message(self, start: bool, protocol_version: int) -> MessageParameters:
+        """Start or pause by writing only the status byte; never echo old data."""
+        if not self.body or self.body[POWER_OFFSET] != 1:
+            raise ValueError("Power the appliance on first")
+        body = parameter_body()
+        body[STATUS_OFFSET] = START_COMMAND if start else PAUSE_COMMAND
+        return MessageParameters(protocol_version, body)
