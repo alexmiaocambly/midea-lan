@@ -162,8 +162,3 @@ invent parallel styles:
   from sibling devices, or encodes a protocol detail, add a short English comment and
   cite the referenced Lua field name / byte offset. This is what later edits rely on to
   avoid regressions or mis-edits.
-
-## Pushing to the fork
-
-After verifying each local change, commit only the changes for the current task
-and push them to `origin/main`. Keep unrelated commits out of the push.
